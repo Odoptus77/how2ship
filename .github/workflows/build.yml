@@ -1,0 +1,88 @@
+# Baut die iOS-App (ohne Signierung) und testet Kernlogik und Backend bei jedem Push.
+name: Build
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  ios:
+    name: iOS-App
+    runs-on: macos-26
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Neuestes Xcode wählen
+        run: |
+          XCODE=$(ls -d /Applications/Xcode_*.app | grep -v -i beta | sort -V | tail -1)
+          sudo xcode-select -s "$XCODE"
+          xcodebuild -version
+
+      - name: PaketlotseCore testen
+        working-directory: ios/PaketlotseCore
+        run: |
+          set -o pipefail
+          swift test 2>&1 | tee ../../core-test.log
+
+      - name: Xcode-Projekt erzeugen
+        working-directory: ios
+        run: |
+          brew install xcodegen
+          cp Config/Secrets.example.xcconfig Config/Secrets.xcconfig
+          xcodegen generate
+
+      - name: App bauen (Simulator)
+        working-directory: ios
+        run: |
+          set -o pipefail
+          xcodebuild build \
+            -project Paketlotse.xcodeproj \
+            -scheme Paketlotse \
+            -destination 'generic/platform=iOS Simulator' \
+            -derivedDataPath ../build \
+            CODE_SIGNING_ALLOWED=NO 2>&1 | tee ../app-build.log
+
+      - name: App bauen (Gerät, unsigniert)
+        working-directory: ios
+        run: |
+          set -o pipefail
+          xcodebuild build \
+            -project Paketlotse.xcodeproj \
+            -scheme Paketlotse \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath ../build \
+            CODE_SIGNING_ALLOWED=NO 2>&1 | tee ../device-build.log
+
+      - name: Fehler als Annotations melden
+        if: always()
+        run: python3 .github/scripts/annotate.py core-test.log app-build.log device-build.log
+
+      - name: Logs hochladen
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-logs
+          path: "*.log"
+
+  backend:
+    name: Backend
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: backend
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: backend/package-lock.json
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm test
